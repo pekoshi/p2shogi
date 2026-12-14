@@ -49,7 +49,7 @@ p2shogi_v9/
 
 ### 定跡を使う
 
-既定では定跡を使いません (`USI_OwnBook` = false)。定跡を使うときは、次の option を設定してください。
+既定では定跡を使いません (`USI_OwnBook` = false)。定跡を使うときは、次の option を設定してください。`BookFile2` / `BookFile3` 以外は、やねうら王と同じ option です。
 
 | option | 既定値 | 説明 |
 |---|---|---|
@@ -73,7 +73,7 @@ BookMoves     = 40
 
 ### 千日手の扱い (千日手を打開するか)
 
-千日手をどのくらい嫌うかは、`DrawValueBlack` と `DrawValueWhite` で決めます。
+千日手をどのくらい嫌うかは、`DrawValueBlack` と `DrawValueWhite` で決めます。どちらもやねうら王と同じ option で、使い方も同じです (dlshogi 系のエンジンにも同じ名前の option がありますが、0〜1000 の勝率で指定するもので意味が違います)。
 
 | option | 既定値 | 説明 |
 |---|---|---|
