@@ -525,6 +525,8 @@ static inline void apply_rows(const std::int16_t* src, std::int16_t* dst, std::i
 		_mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + k), v);
 		if (dst2 != nullptr) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst2 + k), v);
 	}
+#elif defined(__wasm_simd128__)
+	wasm_apply_rows(src, dst, dst2, W, subs, ns, adds, na);
 #else
 	for (int k = 0; k < W; ++k) {
 		int v = src[k];

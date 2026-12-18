@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <iosfwd>
 #include <map>
+#include <memory>
 #include <string>
 
 #include "types.h"
@@ -38,6 +39,11 @@ public:
 	// main threadをUSIメッセージの受信のために待機させる。
 	// "quit"コマンドが送られてくるまでこのループは抜けない。
 	void loop();
+
+#if defined(__EMSCRIPTEN__)
+	// JS(wasm)から呼び出されるUSIコマンドを実行する。
+	int exec_command_from_js(const std::string& cmd);
+#endif
 
 	// --------------------
 	// USI関係の記法変換部
@@ -220,6 +226,7 @@ private:
 	// "quit"が来たら、trueを返す。
 	bool usi_cmdexec(const std::string& cmd);
 
+
 	/*
 		📓 Stochastic Ponderの実装について
 
@@ -240,6 +247,14 @@ private:
 
 #endif
 };
+
+#if defined(__EMSCRIPTEN__)
+// main()を抜けた後もJSから利用できるよう、EngineとUSIEngineのインスタンスを保持する。
+void wasm_keep_alive(std::unique_ptr<IEngine> engine, std::unique_ptr<USIEngine> usi);
+
+// wasm_keep_alive()で保持しているUSIEngineを返す。未登録ならnullptr。
+USIEngine* wasm_usi_instance();
+#endif
 
 } // namespace YaneuraOu
 

@@ -1955,32 +1955,49 @@ std::string USIEngine::value(Value v)
 	return ss.str();
 }
 
-
+#endif  // #if 0 (USI拡張コマンド・工事中)
 
 #if defined(__EMSCRIPTEN__)
 // --------------------
 // EMSCRIPTEN support
 // --------------------
-static StateListPtr states(new StateList(1));
 
-// USI応答部 emscriptenインターフェース
-EMSCRIPTEN_KEEPALIVE extern "C" int usi_command(const char *c_cmd) {
-	std::string cmd(c_cmd);
+namespace {
+// wasm_keep_alive()で保持するインスタンス。プロセス終了まで解放しない。
+std::unique_ptr<IEngine> wasm_engine;
+std::unique_ptr<USIEngine> wasm_usi;
+}  // namespace
 
-	static Position pos;
-	string token;
+void wasm_keep_alive(std::unique_ptr<IEngine> engine, std::unique_ptr<USIEngine> usi) {
+	wasm_engine = std::move(engine);
+	wasm_usi = std::move(usi);
+}
 
-	for (Thread* th : Threads) {
-		if (!th->threadStarted)
-			return 1;
-	}
+USIEngine* wasm_usi_instance() {
+	return wasm_usi.get();
+}
 
-	usi_cmdexec(pos, states, cmd);
+// 💡 wasm_pre.jsからModule.ccall("usi_command", ...)で呼び出される。
+//    戻り値が1のとき、JS側は同じコマンドを再送する。
+EMSCRIPTEN_KEEPALIVE extern "C" int usi_command(const char* c_cmd) {
+	USIEngine* usi = wasm_usi_instance();
+
+	// 起動処理が未完了。JS側に再送してもらう。
+	if (usi == nullptr)
+		return 1;
+
+	usi->exec_command_from_js(std::string(c_cmd));
 
 	return 0;
 }
-#endif
 
+int USIEngine::exec_command_from_js(const std::string& cmd) {
+	// 💡 usi_cmdexec()の戻り値("quit"ならtrue)は使わない。
+	//    "quit"はwasm_pre.jsが先にModule.terminate()で処理するため、ここには届かない。
+	usi_cmdexec(cmd);
+
+	return 0;
+}
 #endif
 
 } // namespace YaneuraOu

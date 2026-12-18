@@ -1000,6 +1000,10 @@ namespace Book
 #else
 		// WASM
         options.add("BookDir", Option("."));
+		// read_book() reads these unconditionally, so register them here too.
+		// Empty means no second/third book, which is all wasm can use.
+		options.add("BookFile2", Option(""));
+		options.add("BookFile3", Option(""));
 #endif
 
 		//  BookEvalDiff: 定跡の指し手で1番目の候補の指し手と、2番目以降の候補の指し手との評価値の差が、

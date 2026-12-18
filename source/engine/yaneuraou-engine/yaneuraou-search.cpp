@@ -8842,8 +8842,13 @@ void engine_main() {
     usi->set_engine(*engine);  // 繧ｨ繝ｳ繧ｸ繝ｳ螳溯｣・ｒ蟾ｮ縺玲崛縺医ｋ縲・
     usi->enqueue_startup_commands(CommandLine::g);
 
-    // USI繧ｳ繝槭Φ繝峨・蠢懃ｭ斐・縺溘ａ縺ｮ繝ｫ繝ｼ繝・
+#if defined(__EMSCRIPTEN__)
+    // engine_main()を抜けた後もJSから利用できるよう、両インスタンスを保持する。
+    wasm_keep_alive(std::move(engine), std::move(usi));
+#else
+    // USIメッセージ処理ループの開始。
     usi->loop();
+#endif
 }
 
 // 縺薙・entry point繧堤匳骭ｲ縺励※縺翫￥縲・

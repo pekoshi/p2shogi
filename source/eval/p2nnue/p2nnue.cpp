@@ -21,6 +21,9 @@
 #if defined(USE_AVX2)
 #include <immintrin.h>
 #endif
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
 #include <memory>
 #include <string>
 #include <type_traits>
@@ -44,6 +47,12 @@
 #include "p2nnue_auxcheap.h"
 #include "p2nnue_endgame_tempo.h"
 #include "p2nnue_mob.h"   // B6 可動域 (P2_MOB)
+
+#if defined(__EMSCRIPTEN__)
+// 📝 WASM には __rdtsc が無いので、診断用計測 (P2RdGuard ほか) は 0 を記録するスタブを使う。
+static inline unsigned long long p2_rdtsc_stub() { return 0; }
+#define __rdtsc() p2_rdtsc_stub()
+#endif
 // 2026-11-05 (fable): profile 16 (hanging-split) だけが読む board_effect を、 LONG_EFFECT_LIBRARY の無い
 //   ビルドでも compile できるようにする。 profile 16 は p2nnue_threat.h で LE 必須を #error しているので、
 //   LE 無しビルドでこのマクロが 0 を返す経路は THREAT_HANG_SPLIT=false の定数畳み込みで消える。
@@ -5904,6 +5913,67 @@ static inline void ft32_apply(const std::int32_t* src, std::int32_t* dst, std::i
 }
 #endif
 
+#if defined(__wasm_simd128__)
+// FT_DIM and the validated OPN width are multiples of 32. Read each block before
+// writing so a Finny refresh can update src in place and copy it to dst2.
+static_assert(FT_DIM % 32 == 0, "wasm FT updates require whole 32-column blocks");
+template <typename Weight>
+static inline void wasm_apply_rows(const std::int16_t* src, std::int16_t* dst, std::int16_t* dst2, int width,
+                                   const Weight* const* subs, int ns, const Weight* const* adds, int na) {
+	auto load_weight = [](const Weight* p) {
+		if constexpr (std::is_same_v<Weight, std::int8_t>) return wasm_i16x8_load8x8(p);
+		else return wasm_v128_load(p);
+	};
+	// Most chain updates replace one or two rows. Inline those counts to remove
+	// both variable-length inner loops; i16 wrapping makes interleaving exact.
+	if (dst2 == nullptr && ns == na) {
+		auto apply_pairs = [&](int pairs) __attribute__((always_inline)) {
+#pragma clang loop unroll_count(4)
+			for (int k = 0; k < width; k += 8) {
+				v128_t v = wasm_v128_load(src + k);
+				for (int i = 0; i < pairs; ++i) {
+					v = wasm_i16x8_sub(v, load_weight(subs[i] + k));
+					v = wasm_i16x8_add(v, load_weight(adds[i] + k));
+				}
+				wasm_v128_store(dst + k, v);
+			}
+		};
+		if (ns == 1) { apply_pairs(1); return; }
+		if (ns == 2) { apply_pairs(2); return; }
+	}
+	for (int k = 0; k < width; k += 32) {
+		v128_t v0 = wasm_v128_load(src + k + 0);
+		v128_t v1 = wasm_v128_load(src + k + 8);
+		v128_t v2 = wasm_v128_load(src + k + 16);
+		v128_t v3 = wasm_v128_load(src + k + 24);
+		for (int s = 0; s < ns; ++s) {
+			const Weight* q = subs[s] + k;
+			v0 = wasm_i16x8_sub(v0, load_weight(q + 0));
+			v1 = wasm_i16x8_sub(v1, load_weight(q + 8));
+			v2 = wasm_i16x8_sub(v2, load_weight(q + 16));
+			v3 = wasm_i16x8_sub(v3, load_weight(q + 24));
+		}
+		for (int x = 0; x < na; ++x) {
+			const Weight* q = adds[x] + k;
+			v0 = wasm_i16x8_add(v0, load_weight(q + 0));
+			v1 = wasm_i16x8_add(v1, load_weight(q + 8));
+			v2 = wasm_i16x8_add(v2, load_weight(q + 16));
+			v3 = wasm_i16x8_add(v3, load_weight(q + 24));
+		}
+		wasm_v128_store(dst + k + 0, v0);
+		wasm_v128_store(dst + k + 8, v1);
+		wasm_v128_store(dst + k + 16, v2);
+		wasm_v128_store(dst + k + 24, v3);
+		if (dst2 != nullptr) {
+			wasm_v128_store(dst2 + k + 0, v0);
+			wasm_v128_store(dst2 + k + 8, v1);
+			wasm_v128_store(dst2 + k + 16, v2);
+			wasm_v128_store(dst2 + k + 24, v3);
+		}
+	}
+}
+#endif
+
 static void refresh_perspective(const Position& pos, Color persp) {
 	const Net& net = *g_net;
 	StateInfo* st = pos.state();
@@ -6047,6 +6117,9 @@ static void refresh_perspective(const Position& pos, Color persp) {
 		for (int a = 0; a < na; ++a) { ft_corr_apply(net, addf[a], en.acc, +1); ft_corr_apply(net, addf[a], dacc, +1); }
 #endif
 #else
+#if defined(__wasm_simd128__)
+		wasm_apply_rows(en.acc, en.acc, dacc, FT_DIM, subs, ns, adds, na);
+#else
 		for (int k = 0; k < FT_DIM; ++k) {
 			int v = en.acc[k];
 			for (int s = 0; s < ns; ++s) v -= subs[s][k];
@@ -6054,6 +6127,7 @@ static void refresh_perspective(const Position& pos, Color persp) {
 			en.acc[k] = (std::int16_t)v;
 			dacc[k]   = (std::int16_t)v;
 		}
+#endif
 #if defined(P2_FT_I8)
 		for (int s = 0; s < ns; ++s) { ft_corr_apply(net, subf[s], en.acc, -1); ft_corr_apply(net, subf[s], dacc, -1); }
 		for (int a = 0; a < na; ++a) { ft_corr_apply(net, addf[a], en.acc, +1); ft_corr_apply(net, addf[a], dacc, +1); }
@@ -6442,6 +6516,8 @@ static __attribute__((noinline)) void ensure_perspective(const Position& pos, Co
 #endif
 			_mm256_storeu_si256(reinterpret_cast<__m256i*>(dacc + k), v);
 		}
+#elif defined(__wasm_simd128__)
+		wasm_apply_rows(bacc, dacc, nullptr, nft, subs, ns, adds, na);
 #else
 		for (int k = 0; k < nft; ++k) {
 			int v = bacc[k];
@@ -6776,6 +6852,25 @@ static inline std::int32_t dot_u8i8(const std::uint8_t* __restrict a, const std:
 	std::int32_t sum = _mm_cvtsi128_si32(s);
 	for (; i < n; ++i) sum += (std::int32_t)w[i] * (std::int32_t)a[i];
 	return sum;
+#elif defined(__wasm_simd128__)
+	// v128: u8 x i8 -> i32. Widen both sides to i16 and use the pairwise dot product.
+	// Products are <= 255 * 128, so the i16 lanes hold them and the i32 lanes hold their sums.
+	v128_t acc = wasm_i32x4_splat(0);
+	int i = 0;
+	for (; i + 16 <= n; i += 16) {
+		const v128_t va = wasm_v128_load(a + i);
+		const v128_t vw = wasm_v128_load(w + i);
+		const v128_t lo = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_low_u8x16(va),
+		                                       wasm_i16x8_extend_low_i8x16(vw));
+		const v128_t hi = wasm_i32x4_dot_i16x8(wasm_u16x8_extend_high_u8x16(va),
+		                                       wasm_i16x8_extend_high_i8x16(vw));
+		acc = wasm_i32x4_add(acc, wasm_i32x4_add(lo, hi));
+	}
+	std::int32_t lanes[4];
+	wasm_v128_store(lanes, acc);
+	std::int32_t sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+	for (; i < n; ++i) sum += (std::int32_t)w[i] * (std::int32_t)a[i];
+	return sum;
 #else
 	std::int32_t sum = 0;
 	for (int i = 0; i < n; ++i) sum += (std::int32_t)w[i] * (std::int32_t)a[i];
@@ -6847,6 +6942,28 @@ static inline void affine16_pf_t(const std::int16_t* __restrict in, const std::i
 			acc[g] = _mm256_add_epi32(acc[g], _mm256_madd_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + g * 16))));
 	}
 	for (int g = 0; g < NG; ++g) _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + g * 8), _mm256_srai_epi32(acc[g], FT_MS));
+#elif defined(__wasm_simd128__)
+	// v128: 4 outputs per vector. The weight pair of an output is contiguous, so
+	// i32x4.dot_i16x8 against a broadcast of the same two inputs gives exactly the
+	// madd_epi16 lanes of the AVX2 path.
+	constexpr int NG = NOUT / 4;
+	constexpr int CE = NOUT * 2;
+	v128_t acc[NG];
+	for (int g = 0; g < NG; ++g) acc[g] = wasm_v128_load(bias_m + g * 4);
+	const int np = in_pad / 2;
+	for (int ip = 0; ip < np; ++ip) {
+		std::int32_t a2;
+		std::memcpy(&a2, in + ip * 2, 4);
+		const v128_t a = wasm_i32x4_splat(a2);
+		const std::int16_t* wb = ws16 + (std::size_t) ip * CE;
+		for (int g = 0; g < NG; ++g)
+			acc[g] = wasm_i32x4_add(acc[g], wasm_i32x4_dot_i16x8(a, wasm_v128_load(wb + g * 8)));
+	}
+	for (int g = 0; g < NG; ++g) {
+		std::int32_t lanes[4];
+		wasm_v128_store(lanes, acc[g]);
+		for (int j = 0; j < 4; ++j) out[g * 4 + j] = lanes[j] >> FT_MS;
+	}
 #else
 	for (int o = 0; o < NOUT; ++o) {
 		std::int64_t s = bias_m[o];
@@ -6911,6 +7028,21 @@ static inline void affine16_t(const std::int16_t* __restrict in, const std::int1
 			acc[g] = _mm256_add_epi32(acc[g], _mm256_madd_epi16(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb + g * 16))));
 	}
 	for (int g = 0; g < NG; ++g) _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + g * 8), acc[g]);
+#elif defined(__wasm_simd128__)
+	constexpr int NG = NOUT / 4;
+	constexpr int CE = NOUT * 2;
+	v128_t acc[NG];
+	for (int g = 0; g < NG; ++g) acc[g] = wasm_v128_load(bias + g * 4);
+	const int np = in_pad / 2;
+	for (int ip = 0; ip < np; ++ip) {
+		std::int32_t a2;
+		std::memcpy(&a2, in + ip * 2, 4);
+		const v128_t a = wasm_i32x4_splat(a2);
+		const std::int16_t* wb = ws16 + (std::size_t) ip * CE;
+		for (int g = 0; g < NG; ++g)
+			acc[g] = wasm_i32x4_add(acc[g], wasm_i32x4_dot_i16x8(a, wasm_v128_load(wb + g * 8)));
+	}
+	for (int g = 0; g < NG; ++g) wasm_v128_store(out + g * 4, acc[g]);
 #else
 	for (int o = 0; o < NOUT; ++o) {
 		std::int32_t s = bias[o];
@@ -6933,6 +7065,16 @@ static inline std::int32_t dot_i16(const std::int16_t* __restrict a, const std::
 	s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
 	s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
 	std::int32_t sum = _mm_cvtsi128_si32(s);
+	for (; i < n; ++i) sum += (std::int32_t) a[i] * (std::int32_t) w[i];
+	return sum;
+#elif defined(__wasm_simd128__)
+	v128_t acc = wasm_i32x4_splat(0);
+	int i = 0;
+	for (; i + 8 <= n; i += 8)
+		acc = wasm_i32x4_add(acc, wasm_i32x4_dot_i16x8(wasm_v128_load(a + i), wasm_v128_load(w + i)));
+	std::int32_t lanes[4];
+	wasm_v128_store(lanes, acc);
+	std::int32_t sum = lanes[0] + lanes[1] + lanes[2] + lanes[3];
 	for (; i < n; ++i) sum += (std::int32_t) a[i] * (std::int32_t) w[i];
 	return sum;
 #else
@@ -7123,6 +7265,12 @@ static inline void affine_par_sparse(const std::uint8_t* __restrict in, const st
 	for (int g = 0; g < ng; ++g)
 		_mm256_storeu_si256(reinterpret_cast<__m256i*>(out + g * 8), acc[g]);
 }
+#endif
+
+// Non-AVX2 builds (wasm) use the same dense i16 kernel for fc0; it has a portable
+// and a v128 implementation, so the choice does not depend on AVX2.
+#if defined(P2_FT_OUT16) && !defined(P2_FC0_16)
+#define P2_FC0_16 affine16_pf_t
 #endif
 
 // ---------------------------------------------------------------------------
@@ -8277,6 +8425,36 @@ static int evaluate_internal(const Position& pos, bool dump) {
 #endif
 		}
 #endif
+#elif defined(__wasm_simd128__) && defined(P2_FT_OUT16) && !defined(P2_FT_I32)
+		// This kernel loads and stores i16 lanes. Other widths use the scalar path.
+		// v128: 8 columns per step. (lo * hi) >> FT_TRS is computed as
+		// ((lo << FT_SA) * (hi << FT_SB)) >> 16 in i32 lanes, which is exact and
+		// overflows neither the i16 shifts nor the i32 product.
+		static_assert(FT_HALF % 8 == 0 && THREAT_LO_DIM % 8 == 0 && THREAT_HI_DIM % 8 == 0, "transform の列の単位 (wasm)");
+		const v128_t ccl = wasm_i16x8_splat((short) FT_CLAMP);
+		const v128_t zero = wasm_i32x4_splat(0);
+		// qsearch scales the threat rows; pre-scale into a scratch buffer so the hot loop stays simple.
+		std::int16_t b_scaled[THREAT_ACC_DIM];
+		const std::int16_t* bsrc = b;
+		if (b != nullptr && qs_scale != 256) {
+			for (int i = 0; i < THREAT_ACC_DIM; ++i) b_scaled[i] = (std::int16_t)(((long) b[i] * qs_scale) >> 8);
+			bsrc = b_scaled;
+		}
+		for (int j = 0; j < half; j += 8) {
+			v128_t lo = wasm_v128_load(a + j);
+			v128_t hi = wasm_v128_load(a + j + half);
+			if (bsrc != nullptr) {
+				if (j < THREAT_LO_DIM) lo = wasm_i16x8_add(lo, wasm_i16x8_shl(wasm_v128_load(bsrc + j), FT_KS));
+				if (j < THREAT_HI_DIM) hi = wasm_i16x8_add(hi, wasm_i16x8_shl(wasm_v128_load(bsrc + THREAT_LO_DIM + j), FT_KS));
+			}
+			lo = wasm_i16x8_shl(wasm_i16x8_max(wasm_i16x8_min(lo, ccl), zero), FT_SA);
+			hi = wasm_i16x8_shl(wasm_i16x8_max(wasm_i16x8_min(hi, ccl), zero), FT_SB);
+			v128_t pl = wasm_i32x4_shr(wasm_i32x4_mul(wasm_i32x4_extend_low_i16x8(lo),
+			                                          wasm_i32x4_extend_low_i16x8(hi)), 16);
+			v128_t ph = wasm_i32x4_shr(wasm_i32x4_mul(wasm_i32x4_extend_high_i16x8(lo),
+			                                          wasm_i32x4_extend_high_i16x8(hi)), 16);
+			wasm_v128_store(out + j, wasm_i16x8_narrow_i32x4(pl, ph));
+		}
 #else
 		auto thr_s = [&](int w) { return qs_scale == 256 ? w : (int)(((long)w * qs_scale) >> 8); };
 		for (int j = 0; j < half; ++j) {
@@ -11355,7 +11533,12 @@ void load_eval() {
 	//   相対名 = <exe のフォルダ>/<EvalDir>/<名前> (YO の evaluate_nnue.cpp と同じ Path::Combine 2 段)、
 	//   絶対パス = そのまま (Path::Combine が IsAbsolute を素通しする)。 空 = 無効 (進行度 / KH / OPN)。
 	//   読めなければ YO の nn.bin と同じく Error! を出して終了する (黙って別の評価で走らせない)。
+#if defined(__EMSCRIPTEN__)
+	// 📝 wasmではEmscriptenの仮想FS上で動くため、EvalDirをそのまま仮想FS上のパスとして扱う。
+	const std::string eval_dir = g_eval_dir;
+#else
 	const std::string eval_dir = Path::Combine(Directory::GetBinaryFolder(), g_eval_dir);
+#endif
 	auto resolve = [&](const std::string& f) { return f.empty() ? f : Path::Combine(eval_dir, f); };
 	auto die = [](const char* opt, const std::string& p) {
 		sync_cout << "info string Error! " << opt << ": failed to read " << p << sync_endl;

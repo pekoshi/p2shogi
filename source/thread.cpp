@@ -65,16 +65,17 @@ Thread::Thread(Search::SharedState& sharedState,
 
 #else
     // yaneuraou.wasm
-    // wait_for_search_finished すると、ブラウザのメインスレッドをブロックしデッドロックが発生するため、コメントアウト。
-    //
-    // 新しいスレッドが cv を設定するのを待ってから、ブラウザに処理をパスしたいが、
-    // 新しいスレッド用のworkerを作成するためには、いったんブラウザに処理をパスする必要がある。
-    //
-    // https://bugzilla.mozilla.org/show_bug.cgi?id=1049079
-    //
-    // threadStarted という変数を設けて全てのスレッドが開始するまでリトライするようにする
-    //
-    // 参考：https://github.com/lichess-org/stockfish.wasm/blob/a022fa1405458d1bc1ba22fe813bace961859102/src/thread.cpp#L38
+    // wait_for_search_finished すると、ブラウザのメインスレッドをブロックしデッドロックが発生するため、呼ばない。
+    // 📝 元のコードではここで run_custom_job を呼ばずに何もしないため、worker が生成されず
+    //    start_searching() で null 参照になっていた。Workerの生成だけをここで同期的に行う。
+    this->numaAccessToken = binder();
+#if STOCKFISH
+    this->worker = make_unique_large_page<Search::Worker>(
+      sharedState, std::move(sm), n, idxInNuma, totalNuma, this->numaAccessToken);
+#else
+    this->worker = std::move(worker_factory(sharedState,
+                                            {n, idxInNuma, totalNuma, this->numaAccessToken}));
+#endif
 #endif
 }
 
@@ -337,7 +338,7 @@ void ThreadPool::set(const NumaConfig&   numaConfig,
         // 生成したスレッドに対してThread::clear_worker()を呼び出す。
         // 🤔 std::make_unique<Thread>()でもWorker::clear()が呼び出されるので
         //     起動時には二重にclearしてしまうが、仕方がないか…。
-        clear();
+    clear();
 
         // 🤔 これ、ThreadPool::clear()のなかでやっているので不要なのでは…。
         main_thread()->wait_for_search_finished();
